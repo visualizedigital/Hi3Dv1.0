@@ -40,12 +40,21 @@ def _build() -> dict:
     import triton.language as tl
     from triton.language.extra import libdevice
 
-    @triton.jit
-    def r16(x):
-        # x rounded to fp16 and back, as the eager op stores it: inline PTX, since Triton folds a plain
-        # .to(float16).to(float32) round trip away (measured: the products then match one rounding, not two)
-        return tl.inline_asm_elementwise("{ .reg .b16 h; cvt.rn.f16.f32 h, $1; cvt.f32.f16 $0, h; }", "=f,f", [x],
-                                         dtype=tl.float32, is_pure=True, pack=1)
+    import torch
+
+    if getattr(torch.version, "hip", None):
+        # ROCm (Spellcast3D's AMD port): the same round trip in AMDGCN, round to nearest even as cvt.rn
+        @triton.jit
+        def r16(x):
+            return tl.inline_asm_elementwise("v_cvt_f16_f32 $0, $1\n\tv_cvt_f32_f16 $0, $0", "=v,v", [x],
+                                             dtype=tl.float32, is_pure=True, pack=1)
+    else:
+        @triton.jit
+        def r16(x):
+            # x rounded to fp16 and back, as the eager op stores it: inline PTX, since Triton folds a plain
+            # .to(float16).to(float32) round trip away (measured: the products then match one rounding, not two)
+            return tl.inline_asm_elementwise("{ .reg .b16 h; cvt.rn.f16.f32 h, $1; cvt.f32.f16 $0, h; }", "=f,f",
+                                             [x], dtype=tl.float32, is_pure=True, pack=1)
 
     @triton.jit
     def norm_mod_kernel(X, Y, W, B, S1, SH, n, C, stride_x, stride_y, eps,
