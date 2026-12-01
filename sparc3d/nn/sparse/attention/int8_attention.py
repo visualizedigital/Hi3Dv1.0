@@ -17,8 +17,8 @@ softmax's max and exp2 argument instead of multiplying every logit: 3-9 % off a 
 ulp of the straight form's.
 
 It changes the numbers (the int8 logits, the fp16 partial sums): a different rounding, judged end to end against
-the samplers' rounding-only control before an engine turns it on. Usable on CUDA cards from sm_80 (Triton's int8
-mma.sync) with Triton installed; ``install`` runs ``self_check`` first and leaves the hook unset when it fails.
+the samplers' rounding-only control before an engine turns it on. Targets CUDA sm_80+ and HIP gfx1201 with Triton
+installed. ``install`` runs ``self_check`` first and leaves the hook unset when it fails.
 
     install(pv_f16=True, device=None) -> bool    the hooks set (True) or not (False, the reason in ``state()``)
     attention(q, k, v, pv_f16=True)               q [N, H, 96], k and v [L, H, 96] (or with a leading 1; the last
@@ -36,7 +36,11 @@ from ... import accel
 HEAD_DIM = 96
 MIN_TOKENS = 64
 LOG2E = 1.4426950408889634
-BLOCK_M, BLOCK_N, WARPS, STAGES = 128, 64, 4, 3       # the fastest of a tile sweep on an RTX 3060 (1.8x flash-attn)
+if torch.version.hip:
+    # Opt-in starting tile. Keeps the 64-key PV reduction and compiles spill-free for wave32 (generic strides).
+    BLOCK_M, BLOCK_N, WARPS, STAGES = 64, 64, 8, 1
+else:
+    BLOCK_M, BLOCK_N, WARPS, STAGES = 128, 64, 4, 3   # fastest on RTX 3060 (1.8x flash-attn)
 QUANT_ROWS = 64
 
 _kernels: dict | None = None
@@ -50,6 +54,15 @@ def _build() -> dict:
     import triton
     import triton.language as tl
     from triton.language.extra import libdevice
+
+    if torch.version.hip:
+        @triton.jit
+        def rint(x):
+            return libdevice.nearbyint(x)
+    else:
+        @triton.jit
+        def rint(x):
+            return libdevice.rint(x)
 
     @triton.jit
     def quant_kernel(X, Q, S, M, n_rows, stride_xn, stride_xh, mult,
@@ -69,8 +82,8 @@ def _build() -> dict:
             xb = xb - tl.load(M + h * 96 + cb)[None, :]
         amax = tl.maximum(tl.maximum(tl.max(tl.abs(xa), axis=1), tl.max(tl.abs(xb), axis=1)), 1e-30)
         inv = 127.0 / amax
-        qa = libdevice.rint(xa * inv[:, None])
-        qb = libdevice.rint(xb * inv[:, None])
+        qa = rint(xa * inv[:, None])
+        qb = rint(xb * inv[:, None])
         obase = Q + (h.to(tl.int64) * n_rows + rows[:, None]) * 96
         tl.store(obase + ca[None, :], qa.to(tl.int8), mask=rmask[:, None])
         tl.store(obase + cb[None, :], qb.to(tl.int8), mask=rmask[:, None])
@@ -202,9 +215,14 @@ def self_check(device: torch.device) -> tuple[bool, str]:
     """The kernels once on a random table (1000 tokens: a masked last block; v strided as in the packed qkv),
     against fp32 attention: finite, and within 3 % relative L2 (they measure well under 1 %)."""
     try:
-        major, minor = torch.cuda.get_device_capability(device)
-        if (major, minor) < (8, 0):
-            return False, f"sm_{major}{minor}: Triton's int8 tensor-core products need sm_80"
+        if torch.version.hip:
+            arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+            if arch != "gfx1201":
+                return False, f"Hi3D's HIP int8 attention targets gfx1201, found {arch}"
+        else:
+            major, minor = torch.cuda.get_device_capability(device)
+            if (major, minor) < (8, 0):
+                return False, f"sm_{major}{minor}: Triton's int8 tensor-core products need sm_80"
         g = torch.Generator(device=device).manual_seed(0)
         qkv = torch.randn((1000, 3, 4, HEAD_DIM), device=device, dtype=torch.float16, generator=g)
         q, k, v = qkv.unbind(1)
