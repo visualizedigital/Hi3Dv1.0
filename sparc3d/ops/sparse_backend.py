@@ -20,6 +20,29 @@ _SPCONV_INT32_BYTE_LIMIT = 2**31 - 1
 
 _spconv_conv_class: Optional[type] = None
 
+_BACKEND: Optional[str] = None
+
+
+def backend() -> str:
+    """The sparse-convolution backend: ``spconv``, or ``flex_gemm`` where spconv cannot be imported (ROCm: no AMD
+    build; Spellcast3D's ROCm port) or SPARC3D_SPARSE_BACKEND=flex_gemm asks for it. Decided once per process."""
+    global _BACKEND
+    if _BACKEND is None:
+        import os
+
+        wanted = os.environ.get("SPARC3D_SPARSE_BACKEND", "").strip().lower()
+        if wanted in ("spconv", "flex_gemm"):
+            _BACKEND = wanted
+        else:
+            try:
+                import spconv.pytorch  # noqa: F401
+
+                _BACKEND = "spconv"
+            except Exception:  # noqa: BLE001 - absent, or a CUDA build that does not load
+                _BACKEND = "flex_gemm"
+        print(f"[SPARC3D] sparse convolutions: {_BACKEND}", flush=True)
+    return _BACKEND
+
 
 def _spconv():
     """Import spconv's PyTorch namespace, with an actionable error if it is absent."""
@@ -194,7 +217,8 @@ def Conv3d(
             f"only submanifold padding {kernel_size // 2} is supported, got {padding}"
         )
 
-    conv = _submanifold_conv_class()(
+    conv_class = FlexSubMConv3d if backend() == "flex_gemm" else _submanifold_conv_class()
+    conv = conv_class(
         in_channels,
         out_channels,
         kernel_size=kernel_size,
@@ -235,7 +259,6 @@ def sparse_tensor(
         raise ValueError(f"expected coords [N, 4], got {tuple(coords.shape)}")
     coords = coords.int().contiguous()
 
-    spconv = _spconv()
     grid = coords[:, 1:]
     if int(grid.min()) < 0:
         raise ValueError("grid coordinates must be non-negative")
@@ -246,7 +269,8 @@ def sparse_tensor(
         raise ValueError(
             f"grid coordinates reach {extent}, outside spatial_shape {spatial_shape}"
         )
-    return spconv.SparseConvTensor(
+    tensor_class = FlexSparseTensor if backend() == "flex_gemm" else _spconv().SparseConvTensor
+    return tensor_class(
         features=feats,
         indices=coords,
         spatial_shape=list(spatial_shape),
@@ -269,8 +293,8 @@ def sparse_tensor_from(
 ) -> Any:
     """``sparse_tensor`` over coordinates already checked once (``geometry_of``): no host
     synchronisation, and the convolutions find the index pairs computed before."""
-    spconv = _spconv()
-    return spconv.SparseConvTensor(
+    tensor_class = FlexSparseTensor if backend() == "flex_gemm" else _spconv().SparseConvTensor
+    return tensor_class(
         features=feats,
         indices=coords.int().contiguous(),
         spatial_shape=geometry["spatial_shape"],
@@ -315,3 +339,145 @@ def replace_feats(tensor: Any, feats: torch.Tensor) -> Any:
             f"got {feats.shape[0]}"
         )
     return tensor.replace_feature(feats)
+
+
+# ---- flex_gemm backend (Spellcast3D's ROCm port: spconv has no AMD build) ----------------------------------------
+# The same submanifold convolution on flex_gemm's kernels. Weights keep spconv's layout and names,
+# (out, k0, k1, k2, in) as `weight` and `bias`, so the released checkpoints load unchanged: flex_gemm takes that
+# layout as is (checked against torch's dense conv3d: rocm-tests/tools/flexgemm_axis_check.py in the port).
+
+
+class _NeighbourData:
+    """A tensor lineage's cached neighbour map, kept in ``indice_dict`` like spconv's submanifold IndiceData."""
+
+    is_subm = True
+
+    def __init__(self, cache: Any = None, table: Any = None):
+        self.cache = cache          # flex_gemm's neighbour cache
+        self.table = table          # [N, K] neighbour rows (-1: none) for the chunked path
+
+
+class FlexSparseTensor:
+    """The parts of spconv's SparseConvTensor this package uses: features, indices [N, 4] (batch, x, y, z),
+    spatial_shape, batch_size, indice_dict, replace_feature."""
+
+    def __init__(self, features: torch.Tensor, indices: torch.Tensor, spatial_shape: Any, batch_size: int,
+                 indice_dict: Optional[dict] = None):
+        self.features = features
+        self.indices = indices
+        self.spatial_shape = list(spatial_shape)
+        self.batch_size = int(batch_size)
+        self.indice_dict = {} if indice_dict is None else indice_dict
+
+    def replace_feature(self, features: torch.Tensor) -> "FlexSparseTensor":
+        return FlexSparseTensor(features, self.indices, self.spatial_shape, self.batch_size, self.indice_dict)
+
+    def find_indice_pair(self, key: Optional[str]) -> Any:
+        return None if key is None else self.indice_dict.get(key)
+
+
+def _neighbour_table(indices: torch.Tensor, spatial_shape: Any, kernel_size: tuple) -> torch.Tensor:
+    """[N, K] row of each kernel offset's neighbour (-1 where there is none), offsets in the weight's order
+    (k0 slowest), by a sorted-key search: torch only, any size."""
+    dims = [int(d) for d in spatial_shape]
+    idx = indices.long()
+    def key(c):     # batch, x, y, z -> one int64
+        return ((c[:, 0] * dims[0] + c[:, 1]) * dims[1] + c[:, 2]) * dims[2] + c[:, 3]
+    keys = key(idx)
+    order = torch.argsort(keys)
+    sorted_keys = keys[order]
+    r = [k // 2 for k in kernel_size]
+    table = torch.full((len(idx), prod(kernel_size)), -1, dtype=torch.long, device=idx.device)
+    col = 0
+    for a in range(-r[0], r[0] + 1):
+        for b in range(-r[1], r[1] + 1):
+            for c in range(-r[2], r[2] + 1):
+                n = idx.clone()
+                n[:, 1] += a; n[:, 2] += b; n[:, 3] += c
+                inside = ((n[:, 1] >= 0) & (n[:, 1] < dims[0]) & (n[:, 2] >= 0) & (n[:, 2] < dims[1])
+                          & (n[:, 3] >= 0) & (n[:, 3] < dims[2]))
+                nk = key(n.clamp(min=0))
+                pos = torch.searchsorted(sorted_keys, nk).clamp(max=len(sorted_keys) - 1)
+                hit = inside & (sorted_keys[pos] == nk)
+                table[:, col] = torch.where(hit, order[pos], torch.full_like(pos, -1))
+                col += 1
+    return table
+
+
+class FlexSubMConv3d(nn.Module):
+    """spconv.SubMConv3d's contract on flex_gemm: same parameters, returns a FlexSparseTensor over the input's
+    coordinates in their order, ignores autocast and returns the input's dtype (as the spconv subclass above)."""
+
+    CHUNK_ROWS = 250_000
+
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3, bias: bool = True,
+                 indice_key: Optional[str] = None, **_unused: Any):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.kernel_size = (kernel_size,) * 3 if isinstance(kernel_size, int) else tuple(kernel_size)
+        self.stride = (1, 1, 1)
+        self.padding = tuple(k // 2 for k in self.kernel_size)
+        self.dilation = (1, 1, 1)
+        self.output_padding = (0, 0, 0)
+        self.indice_key = indice_key
+        self.weight = nn.Parameter(torch.empty(out_channels, *self.kernel_size, in_channels))
+        self.bias = nn.Parameter(torch.empty(out_channels)) if bias else None
+        nn.init.kaiming_uniform_(self.weight, a=5**0.5)
+        if self.bias is not None:
+            nn.init.zeros_(self.bias)
+
+    def _data(self, x: FlexSparseTensor) -> _NeighbourData:
+        data = x.find_indice_pair(self.indice_key)
+        if data is None:
+            data = _NeighbourData()
+            if self.indice_key is not None:
+                x.indice_dict[self.indice_key] = data
+        return data
+
+    def _flex(self, x: FlexSparseTensor, data: _NeighbourData) -> torch.Tensor:
+        from flex_gemm.ops.spconv import sparse_submanifold_conv3d
+
+        shape = torch.Size([x.batch_size, self.in_channels, *x.spatial_shape])
+        out, cache = sparse_submanifold_conv3d(x.features.contiguous(), x.indices, shape, self.weight, self.bias,
+                                               data.cache, self.dilation)
+        if data.cache is None and not torch.is_grad_enabled():
+            for name in ("valid_signal_i", "valid_signal_o", "valid_signal_seg"):    # backward only
+                if hasattr(cache, name):
+                    delattr(cache, name)
+        data.cache = cache
+        return out
+
+    def _chunked(self, x: FlexSparseTensor, data: _NeighbourData) -> torch.Tensor:
+        """Rows past the kernels' int32 indexing: per offset, gathered rows times that offset's weight."""
+        if data.table is None:
+            data.table = _neighbour_table(x.indices, x.spatial_shape, self.kernel_size)
+        feats = x.features
+        weights = self.weight.reshape(self.out_channels, -1, self.in_channels)
+        out = torch.zeros((len(feats), self.out_channels), dtype=feats.dtype, device=feats.device)
+        for start in range(0, len(feats), self.CHUNK_ROWS):
+            stop = min(start + self.CHUNK_ROWS, len(feats))
+            rows = data.table[start:stop]
+            for k in range(weights.shape[1]):
+                nb = rows[:, k]
+                hit = nb >= 0
+                if bool(hit.any()):
+                    out[start:stop][hit] += feats[nb[hit]] @ weights[:, k, :].T
+        if self.bias is not None:
+            out.add_(self.bias)
+        return out
+
+    def forward(self, x: FlexSparseTensor) -> FlexSparseTensor:
+        feats_dtype = x.features.dtype
+        element = max(x.features.element_size(), self.weight.element_size())
+        with torch.autocast("cuda", enabled=False):
+            if feats_dtype != self.weight.dtype:
+                x = x.replace_feature(x.features.to(self.weight.dtype))
+            data = self._data(x)
+            if x.features.numel() * element >= _SPCONV_INT32_BYTE_LIMIT:
+                out = self._chunked(x, data)
+            else:
+                out = self._flex(x, data)
+            if out.dtype != feats_dtype:
+                out = out.to(feats_dtype)
+        return x.replace_feature(out)
