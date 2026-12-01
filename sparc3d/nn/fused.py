@@ -56,6 +56,16 @@ def _build() -> dict:
             return tl.inline_asm_elementwise("{ .reg .b16 h; cvt.rn.f16.f32 h, $1; cvt.f32.f16 $0, h; }", "=f,f",
                                              [x], dtype=tl.float32, is_pure=True, pack=1)
 
+    if getattr(torch.version, "hip", None):
+        # ROCm: Triton's AMD libdevice has no rint; nearbyint is the same round-half-to-even (Spellcast3D's port)
+        @triton.jit
+        def rint(x):
+            return libdevice.nearbyint(x)
+    else:
+        @triton.jit
+        def rint(x):
+            return libdevice.rint(x)
+
     @triton.jit
     def norm_mod_kernel(X, Y, W, B, S1, SH, n, C, stride_x, stride_y, eps,
                         AFFINE: tl.constexpr, MODULATE: tl.constexpr, BLOCK_C: tl.constexpr,
@@ -120,7 +130,7 @@ def _build() -> dict:
                 gmask = g * GROUP < C
                 amax = tl.maximum(tl.max(tl.abs(y2), axis=1), 1e-30)
                 inv = tl.div_rn(tl.full([NG], 127.0, tl.float32), amax)
-                q = tl.minimum(tl.maximum(libdevice.rint(y2 * inv[:, None]), -127.0), 127.0)
+                q = tl.minimum(tl.maximum(rint(y2 * inv[:, None]), -127.0), 127.0)
                 c2 = g[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
                 tl.store(Q + row.to(tl.int64) * stride_q + c2, q.to(tl.int8), mask=c2 < C)
                 tl.store(S + row.to(tl.int64) * stride_s + g, tl.div_rn(amax, tl.full([NG], 127.0, tl.float32)),
@@ -257,9 +267,13 @@ def check(device: torch.device) -> tuple[bool, str]:
         sh = (0.1 * torch.randn((2112,), device=device, generator=g)).half()
         w = 1 + 0.1 * torch.randn((2112,), device=device, generator=g)
         b = 0.1 * torch.randn((2112,), device=device, generator=g)
-        want = (F.layer_norm(x.float(), (2112,), eps=1e-6).half() * s1) + sh
+        scaled = F.layer_norm(x.float(), (2112,), eps=1e-6).half() * s1
+        want = scaled + sh
         got = norm_modulate(x, 1e-6, scale1=s1, shift=sh)
-        if not _close(got, want):
+        # steps of the larger addend: where scaled + shift cancels, one rounding step of the norm (a sum in another
+        # order: Triton's tree vs the eager kernel's) is many steps of the tiny result (ROCm, gfx1201: 1 element
+        # in 78,144 at 16 steps). Spellcast3D's ROCm port.
+        if not _close(got, want, scaled.float().abs().maximum(sh.float().abs())):
             return False, "norm_modulate (modulated) differs from the eager ops by more than two rounding steps"
         want = F.layer_norm(x.float(), (2112,), w, b, eps=1e-6).half()
         got = norm_modulate(x, 1e-6, weight=w, bias=b)
@@ -305,8 +319,10 @@ def _same_quant(got: tuple[torch.Tensor, torch.Tensor], row16: torch.Tensor, gro
     return torch.equal(got[0], q) and torch.equal(got[1], s)
 
 
-def _close(got: torch.Tensor, want: torch.Tensor) -> bool:
-    """Within two fp16 rounding steps of the eager value everywhere."""
+def _close(got: torch.Tensor, want: torch.Tensor, magnitude: torch.Tensor | None = None) -> bool:
+    """Within two fp16 rounding steps of the eager value everywhere; steps of ``magnitude`` where it is given (a
+    sum's larger addend: the rounding a sum can show), else of the value itself."""
     w = want.float()
-    step = torch.where(w == 0, torch.full_like(w, 2.0 ** -24), (w.abs().log2().floor() - 10).exp2())
+    m = w.abs() if magnitude is None else torch.maximum(w.abs(), magnitude)
+    step = torch.where(m == 0, torch.full_like(w, 2.0 ** -24), (m.log2().floor() - 10).exp2())
     return bool(((got.float() - w).abs() <= 2 * step + 1e-6).all())
