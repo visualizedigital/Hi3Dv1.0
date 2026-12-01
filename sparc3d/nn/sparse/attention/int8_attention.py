@@ -8,8 +8,9 @@ kernel (the queries are the tokens, the keys the context; k and v may have anoth
 it to 128 (SageAttention's kernels take 64 or 128): q and k quantised to int8 with one scale per token and head
 (k's mean over the tokens subtracted first, which leaves every softmax row unchanged; q carrying the softmax scale
 and log2(e)), the logits from int8 tensor-core products summed exactly in int32, the softmax in exp2, P rounded to
-fp16 and multiplied by v in fp16, each 64-key block's product summed in fp16 and added to an fp32 accumulator
-("fp16+fp32", as SageAttention's sm_8x kernel; ``pv_f16=False`` sums in fp32). The 96 channels run as a 64- and a
+fp16 and multiplied by fp16 v. CUDA sums each 64-key block in fp16 and adds it to an fp32 accumulator
+("fp16+fp32", as in SageAttention's sm_8x kernel). On gfx1201 the 32-key blocks accumulate in fp32
+(``pv_f16=False``). The 96 channels run as a 64- and a
 32-wide piece (Triton's tiles are powers of two). A block's fp16 sum overflows only past |v| ~ 1000; the knight's
 passes 1 and 3 peak at |v| 61 and 43 (17x and 24x below), their block sums at 281 and 233 (230x below fp16's max).
 The full key blocks run without masks (the block past the end alone is masked) and q's scale is folded into the
@@ -20,8 +21,8 @@ It changes the numbers (the int8 logits, the fp16 partial sums): a different rou
 the samplers' rounding-only control before an engine turns it on. Targets CUDA sm_80+ and HIP gfx1201 with Triton
 installed. ``install`` runs ``self_check`` first and leaves the hook unset when it fails.
 
-    install(pv_f16=True, device=None) -> bool    the hooks set (True) or not (False, the reason in ``state()``)
-    attention(q, k, v, pv_f16=True)               q [N, H, 96], k and v [L, H, 96] (or with a leading 1; the last
+    install(pv_f16=DEFAULT_PV_F16, device=None) -> bool    the hooks set (True) or not (False, the reason in ``state()``)
+    attention(q, k, v, pv_f16=DEFAULT_PV_F16)     q [N, H, 96], k and v [L, H, 96] (or with a leading 1; the last
                                                   dimension contiguous): softmax(q k^T / sqrt(96)) v
 """
 
@@ -37,10 +38,12 @@ HEAD_DIM = 96
 MIN_TOKENS = 64
 LOG2E = 1.4426950408889634
 if torch.version.hip:
-    # Opt-in starting tile. Keeps the 64-key PV reduction and compiles spill-free for wave32 (generic strides).
-    BLOCK_M, BLOCK_N, WARPS, STAGES = 64, 64, 8, 1
+    # gfx1201: fastest relative to interleaved SDPA at 11,918 and 26,086 queries, for self and cross attention.
+    BLOCK_M, BLOCK_N, WARPS, STAGES = 64, 32, 4, 1
+    DEFAULT_PV_F16 = False
 else:
     BLOCK_M, BLOCK_N, WARPS, STAGES = 128, 64, 4, 3   # fastest on RTX 3060 (1.8x flash-attn)
+    DEFAULT_PV_F16 = True
 QUANT_ROWS = 64
 
 _kernels: dict | None = None
@@ -176,7 +179,7 @@ def _quantize(x: torch.Tensor, mult: float = 1.0, mean: torch.Tensor | None = No
     return q, s
 
 
-def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pv_f16: bool = True) -> torch.Tensor:
+def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pv_f16: bool = DEFAULT_PV_F16) -> torch.Tensor:
     """softmax(q k^T / sqrt(96)) v over one sequence; q fp16 [N, H, 96], k and v [L, H, 96] (each with a leading 1
     allowed), the last dimension contiguous; the answer in q's shape and dtype."""
     batched = q.dim() == 4
@@ -253,7 +256,7 @@ def state() -> dict:
     return dict(_state)
 
 
-def install(pv_f16: bool = True, device: torch.device | None = None) -> bool:
+def install(pv_f16: bool = DEFAULT_PV_F16, device: torch.device | None = None) -> bool:
     """Set ``accel.self_attention`` and ``accel.cross_attention`` to this kernel after ``self_check`` on ``device``
     (default: the current card); calls it cannot take (``usable``) decline, and the transformer keeps flash-attn /
     SDPA for them. A call whose kernel fails (anything but the card's out-of-memory or CUDA errors, which

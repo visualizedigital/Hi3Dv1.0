@@ -30,15 +30,21 @@ def flash_attn_for(device: torch.device):
     return _flash_on(device.index if device.index is not None else torch.cuda.current_device())
 
 
+def _sdpa_span(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None) -> torch.Tensor:
+    return F.scaled_dot_product_attention(
+        q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None],
+        scale=scale)[0].transpose(0, 1)
+
+
 def sdpa_spans(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_q: list[int], cu_k: list[int],
                scale: float | None = None) -> torch.Tensor:
     """Variable-length attention over [N, H, D] spans with PyTorch's kernel, one span at a time."""
+    if cu_q == [0, len(q)] and cu_k == [0, len(k)]:
+        return _sdpa_span(q, k, v, scale)
     out = torch.empty_like(q)
     for i in range(len(cu_q) - 1):
         qs, ks = slice(cu_q[i], cu_q[i + 1]), slice(cu_k[i], cu_k[i + 1])
-        out[qs] = F.scaled_dot_product_attention(
-            q[qs].transpose(0, 1)[None], k[ks].transpose(0, 1)[None], v[ks].transpose(0, 1)[None],
-            scale=scale)[0].transpose(0, 1)
+        out[qs] = _sdpa_span(q[qs], k[ks], v[ks], scale)
     return out
 
 
