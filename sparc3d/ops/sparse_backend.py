@@ -6,6 +6,7 @@ Modified for Spellcast3D: a tensor's grid, batch size and index pairs kept for r
 
 from __future__ import annotations
 
+from itertools import islice, product
 from math import prod
 from typing import Any, Optional, Tuple
 
@@ -24,14 +25,15 @@ _BACKEND: Optional[str] = None
 
 
 def backend() -> str:
-    """The sparse-convolution backend: ``spconv``, or ``flex_gemm`` where spconv cannot be imported (ROCm: no AMD
-    build; Spellcast3D's ROCm port) or SPARC3D_SPARSE_BACKEND=flex_gemm asks for it. Decided once per process."""
+    """Use flex_gemm on HIP. Else respect the override or prefer an importable spconv."""
     global _BACKEND
     if _BACKEND is None:
         import os
 
         wanted = os.environ.get("SPARC3D_SPARSE_BACKEND", "").strip().lower()
-        if wanted in ("spconv", "flex_gemm"):
+        if torch.version.hip:
+            _BACKEND = "flex_gemm"
+        elif wanted in ("spconv", "flex_gemm"):
             _BACKEND = wanted
         else:
             try:
@@ -354,7 +356,7 @@ class _NeighbourData:
 
     def __init__(self, cache: Any = None, table: Any = None):
         self.cache = cache          # flex_gemm's neighbour cache
-        self.table = table          # [N, K] neighbour rows (-1: none) for the chunked path
+        self.table = table          # first half of the kernel's neighbour rows, mirrored during reduction
 
 
 class FlexSparseTensor:
@@ -377,8 +379,8 @@ class FlexSparseTensor:
 
 
 def _neighbour_table(indices: torch.Tensor, spatial_shape: Any, kernel_size: tuple) -> torch.Tensor:
-    """[N, K] row of each kernel offset's neighbour (-1 where there is none), offsets in the weight's order
-    (k0 slowest), by a sorted-key search: torch only, any size."""
+    """First half of the kernel's offsets, in weight order. Each column maps target to source (-1 if absent).
+    Reversing its valid pairs gives the mirrored offset."""
     dims = [int(d) for d in spatial_shape]
     idx = indices.long()
     def key(c):     # batch, x, y, z -> one int64
@@ -387,20 +389,19 @@ def _neighbour_table(indices: torch.Tensor, spatial_shape: Any, kernel_size: tup
     order = torch.argsort(keys)
     sorted_keys = keys[order]
     r = [k // 2 for k in kernel_size]
-    table = torch.full((len(idx), prod(kernel_size)), -1, dtype=torch.long, device=idx.device)
-    col = 0
-    for a in range(-r[0], r[0] + 1):
-        for b in range(-r[1], r[1] + 1):
-            for c in range(-r[2], r[2] + 1):
-                n = idx.clone()
-                n[:, 1] += a; n[:, 2] += b; n[:, 3] += c
-                inside = ((n[:, 1] >= 0) & (n[:, 1] < dims[0]) & (n[:, 2] >= 0) & (n[:, 2] < dims[1])
-                          & (n[:, 3] >= 0) & (n[:, 3] < dims[2]))
-                nk = key(n.clamp(min=0))
-                pos = torch.searchsorted(sorted_keys, nk).clamp(max=len(sorted_keys) - 1)
-                hit = inside & (sorted_keys[pos] == nk)
-                table[:, col] = torch.where(hit, order[pos], torch.full_like(pos, -1))
-                col += 1
+    center = prod(kernel_size) // 2
+    table = torch.empty((len(idx), center), dtype=torch.long, device=idx.device)
+    offsets = product(*(range(-radius, radius + 1) for radius in r))
+    for col, (a, b, c) in enumerate(islice(offsets, center)):
+        n = idx.clone()
+        n[:, 1] += a
+        n[:, 2] += b
+        n[:, 3] += c
+        inside = ((n[:, 1] >= 0) & (n[:, 1] < dims[0]) & (n[:, 2] >= 0) & (n[:, 2] < dims[1])
+                  & (n[:, 3] >= 0) & (n[:, 3] < dims[2]))
+        nk = key(n.clamp(min=0))
+        pos = torch.searchsorted(sorted_keys, nk).clamp(max=len(sorted_keys) - 1)
+        table[:, col] = torch.where(inside & (sorted_keys[pos] == nk), order[pos], -1)
     return table
 
 
@@ -408,7 +409,9 @@ class FlexSubMConv3d(nn.Module):
     """spconv.SubMConv3d's contract on flex_gemm: same parameters, returns a FlexSparseTensor over the input's
     coordinates in their order, ignores autocast and returns the input's dtype (as the spconv subclass above)."""
 
-    CHUNK_ROWS = 250_000
+    # Keep the GEMM shape fixed even for the last rows of a slab or a sparse offset.
+    # 65,536 is the streamed decoder's large-product padding height.
+    CHUNK_ROWS = 65_536
 
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3, bias: bool = True,
                  indice_key: Optional[str] = None, **_unused: Any):
@@ -449,32 +452,51 @@ class FlexSubMConv3d(nn.Module):
         return out
 
     def _chunked(self, x: FlexSparseTensor, data: _NeighbourData) -> torch.Tensor:
-        """Rows past the kernels' int32 indexing: per offset, gathered rows times that offset's weight."""
+        """Match the streamed spconv accumulation order: center, offset and mirror pairs, bias."""
         if data.table is None:
             data.table = _neighbour_table(x.indices, x.spatial_shape, self.kernel_size)
         feats = x.features
         weights = self.weight.reshape(self.out_channels, -1, self.in_channels)
-        out = torch.zeros((len(feats), self.out_channels), dtype=feats.dtype, device=feats.device)
-        for start in range(0, len(feats), self.CHUNK_ROWS):
-            stop = min(start + self.CHUNK_ROWS, len(feats))
-            rows = data.table[start:stop]
-            for k in range(weights.shape[1]):
-                nb = rows[:, k]
-                hit = nb >= 0
-                if bool(hit.any()):
-                    out[start:stop][hit] += feats[nb[hit]] @ weights[:, k, :].T
+        center = weights.shape[1] // 2
+        out = feats.new_empty((len(feats), self.out_channels))
+        chunk = self.CHUNK_ROWS
+
+        def multiply(rows, offset):
+            count = len(rows)
+            if count < chunk:
+                padded = rows.new_zeros((chunk, self.in_channels))
+                padded[:count] = rows
+                rows = padded
+            return (rows @ weights[:, offset, :].T)[:count]
+
+        for start in range(0, len(feats), chunk):
+            out[start:start + chunk] = multiply(feats[start:start + chunk], center)
+
+        def accumulate(source, target, offset):
+            for start in range(0, len(source), chunk):
+                rows = slice(start, start + chunk)
+                out.index_add_(0, target[rows], multiply(feats[source[rows]], offset))
+
+        for offset in range(center):
+            neighbours = data.table[:, offset]
+            targets = (neighbours >= 0).nonzero().flatten()
+            sources = neighbours[targets]
+            accumulate(sources, targets, offset)
+            accumulate(targets, sources, weights.shape[1] - 1 - offset)
         if self.bias is not None:
             out.add_(self.bias)
         return out
 
-    def forward(self, x: FlexSparseTensor) -> FlexSparseTensor:
+    def forward(self, x: FlexSparseTensor, *, large: bool | None = None) -> FlexSparseTensor:
         feats_dtype = x.features.dtype
-        element = max(x.features.element_size(), self.weight.element_size())
+        if large is None:
+            element = max(x.features.element_size(), self.weight.element_size())
+            large = x.features.numel() * element >= _SPCONV_INT32_BYTE_LIMIT
         with torch.autocast("cuda", enabled=False):
             if feats_dtype != self.weight.dtype:
                 x = x.replace_feature(x.features.to(self.weight.dtype))
             data = self._data(x)
-            if x.features.numel() * element >= _SPCONV_INT32_BYTE_LIMIT:
+            if large:
                 out = self._chunked(x, data)
             else:
                 out = self._flex(x, data)

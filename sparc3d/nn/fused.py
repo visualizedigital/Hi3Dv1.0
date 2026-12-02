@@ -268,12 +268,8 @@ def check(device: torch.device) -> tuple[bool, str]:
         w = 1 + 0.1 * torch.randn((2112,), device=device, generator=g)
         b = 0.1 * torch.randn((2112,), device=device, generator=g)
         scaled = F.layer_norm(x.float(), (2112,), eps=1e-6).half() * s1
-        want = scaled + sh
         got = norm_modulate(x, 1e-6, scale1=s1, shift=sh)
-        # steps of the larger addend: where scaled + shift cancels, one rounding step of the norm (a sum in another
-        # order: Triton's tree vs the eager kernel's) is many steps of the tiny result (ROCm, gfx1201: 1 element
-        # in 78,144 at 16 steps). Spellcast3D's ROCm port.
-        if not _close(got, want, scaled.float().abs().maximum(sh.float().abs())):
+        if not _close_modulated(got, scaled, sh):
             return False, "norm_modulate (modulated) differs from the eager ops by more than two rounding steps"
         want = F.layer_norm(x.float(), (2112,), w, b, eps=1e-6).half()
         got = norm_modulate(x, 1e-6, weight=w, bias=b)
@@ -317,6 +313,12 @@ def _same_quant(got: tuple[torch.Tensor, torch.Tensor], row16: torch.Tensor, gro
     q = torch.round(y * inv.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).reshape(n, c)
     s = torch.div(amax, torch.full_like(amax, 127.0))
     return torch.equal(got[0], q) and torch.equal(got[1], s)
+
+
+def _close_modulated(got: torch.Tensor, scaled: torch.Tensor, shift: torch.Tensor) -> bool:
+    # On gfx1201, a rounding step before cancellation can span 16 steps of the final sum.
+    magnitude = scaled.float().abs().maximum(shift.float().abs()) if torch.version.hip else None
+    return _close(got, scaled + shift, magnitude)
 
 
 def _close(got: torch.Tensor, want: torch.Tensor, magnitude: torch.Tensor | None = None) -> bool:

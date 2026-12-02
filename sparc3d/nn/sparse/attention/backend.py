@@ -1,6 +1,6 @@
 """Attention kernels for the sparse transformer and the decoder's windowed attention.
 
-Modified for Spellcast3D: flash-attn where it is installed and the card is sm_80 or newer, else PyTorch's
+Modified for Spellcast3D: flash-attn where it is installed on NVIDIA sm_80 or newer, else PyTorch's
 scaled_dot_product_attention on the same packed tensors (the numbers differ only by kernel rounding).
 """
 
@@ -14,7 +14,9 @@ import torch.nn.functional as F
 
 @functools.lru_cache(maxsize=None)
 def _flash_on(device_index: int):
-    if torch.cuda.get_device_capability(device_index) < (8, 0):
+    # This wheel path is validated on NVIDIA sm_80+. HIP reports a CUDA-style
+    # capability too (12.0 on gfx1201), even with a CUDA-only wheel installed.
+    if torch.version.hip or torch.cuda.get_device_capability(device_index) < (8, 0):
         return None
     try:
         import flash_attn

@@ -565,10 +565,9 @@ def large_conv(conv, tensor) -> torch.Tensor:
 def sparse_conv(conv, feats: torch.Tensor, coords: torch.Tensor, resolution: int, large: bool) -> torch.Tensor:
     """SubMConv3d.forward over the rows of a slab and its halo, on the path the whole level takes."""
     if sparse_backend.backend() == "flex_gemm":
-        # flex_gemm (ROCm port): the convolution's own forward over the slab, its own chunking past int32
         indices = torch.cat([coords.new_zeros((coords.shape[0], 1)), coords], dim=1).int().contiguous()
         tensor = sparse_backend.FlexSparseTensor(feats.contiguous(), indices, [resolution] * 3, 1)
-        return conv(tensor).features
+        return conv(tensor, large=large).features
     spconv = sparse_backend._spconv()
     feats_dtype = feats.dtype
     with torch.autocast("cuda", enabled=False):
