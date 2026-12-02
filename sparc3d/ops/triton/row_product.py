@@ -46,3 +46,25 @@ class RowProduct(torch.autograd.Function):
         rows, weight = ctx.saved_tensors
         return (grad @ weight if ctx.needs_input_grad[0] else None,
                 grad.T @ rows if ctx.needs_input_grad[1] else None)
+
+
+@torch.no_grad()
+def warm_row_products(device: torch.device | str) -> int:
+    """Launch the shipped Hi3D sparse products on one tile each. Return the calibration call count."""
+    if not torch.version.hip or torch.device(device).type != "cuda":
+        return 0
+    from sparc3d.ops.spconv_tuning import shapes
+
+    calls = 0
+    for cin, cout, dtype in shapes():
+        rows = torch.ones((32, cin), device=device, dtype=dtype)
+        # Runtime passes weight[:, offset, :] from the 27 offsets of its 3x3x3 convolution.
+        weight = torch.empty_strided((cout, cin), (27 * cin, 1), device=device, dtype=dtype).fill_(1)
+        RowProduct.apply(rows, weight)
+        # On AMD, Triton asks ptr_range() (or the backing storage size) whether it can
+        # use 32-bit buffer addressing. A center slice can belong to a >2 GiB level.
+        # Compile and launch that variant using the same real tile and a conservative range.
+        rows.ptr_range = lambda: 2**31
+        RowProduct.apply(rows, weight)
+        calls += 2
+    return calls

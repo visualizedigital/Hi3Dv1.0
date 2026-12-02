@@ -567,7 +567,9 @@ def sparse_conv(conv, feats: torch.Tensor, coords: torch.Tensor, resolution: int
     if sparse_backend.backend() == "flex_gemm":
         indices = torch.cat([coords.new_zeros((coords.shape[0], 1)), coords], dim=1).int().contiguous()
         tensor = sparse_backend.FlexSparseTensor(feats.contiguous(), indices, [resolution] * 3, 1)
-        return conv(tensor, large=large).features
+        if torch.version.hip:
+            return conv(tensor, large=large).features
+        return conv(tensor).features
     spconv = sparse_backend._spconv()
     feats_dtype = feats.dtype
     with torch.autocast("cuda", enabled=False):

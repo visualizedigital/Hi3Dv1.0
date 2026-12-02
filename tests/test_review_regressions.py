@@ -5,9 +5,10 @@ import sys
 import unittest
 from itertools import product
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from sparc3d.models.autoencoders import streamed
@@ -41,23 +42,43 @@ class GemmHeights(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
+def cancellation_fixture():
+    coords = torch.tensor(list(product(range(6), [1], range(3))), dtype=torch.int32)
+    feats = torch.ones((len(coords), 1), dtype=torch.float32)
+    conv = sparse.FlexSubMConv3d(1, 1, bias=False)
+    weights = conv.weight.flatten()
+    weights.zero_()
+    weights[4], weights[12], weights[13], weights[22] = 1, -(2 ** 26), 2 ** 26, 1
+    return coords, feats, conv
+
+
 class StreamedConvolution(unittest.TestCase):
     @torch.no_grad()
+    def test_non_hip_flex_matches_03695b6(self):
+        coords, feats, conv = cancellation_fixture()
+        # All 18 output rows and the unpadded aten.mm heights captured at 03695b6.
+        expected = feats.new_tensor([2 ** 26, 1, 1] * 5 + [2 ** 26, 0, 0])
+        self.assertEqual(conv.CHUNK_ROWS, 250_000)
+        for override in ("flex_gemm", ""):  # explicit request or spconv unavailable
+            with self.subTest(override=override), patch.dict(os.environ, SPARC3D_SPARSE_BACKEND=override), \
+                    patch.dict(sys.modules, {"spconv.pytorch": None}), patch.object(torch.version, "hip", None), \
+                    patch.object(sparse, "_BACKEND", None), patch.object(sparse, "_SPCONV_INT32_BYTE_LIMIT", 72):
+                for chunk, heights in [(250_000, {10, 12, 15, 18}), (4, {1, 2, 3, 4})]:
+                    with patch.object(conv, "CHUNK_ROWS", chunk), GemmHeights() as gemms:
+                        actual = streamed.sparse_conv(conv, feats, coords, 6, large=False)
+                    self.assertTrue(torch.equal(actual.flatten(), expected))
+                    self.assertEqual(gemms.rows, heights)
+                # This 12-row window including halo is below the limit, even on a large level.
+                with patch.object(conv, "_flex", return_value=feats[:12]) as small:
+                    streamed.sparse_conv(conv, feats[:12], coords[:12], 6, large=True)
+                    small.assert_called_once()
+
+    @torch.no_grad()
+    @patch.object(torch.version, "hip", "7.13")
     def test_cancellation_with_a_halo_below_the_whole_level_threshold(self):
-        coords = torch.tensor(list(product(range(6), [1], range(3))), dtype=torch.int32)
+        coords, feats, conv = cancellation_fixture()
         level = streamed.Level.build(coords, 6)
-        feats = torch.ones((level.n, 1), dtype=torch.float32)
         limit = feats.numel() * feats.element_size()
-        conv = sparse.FlexSubMConv3d(1, 1, bias=False)
-        weights = conv.weight.view(-1)
-        weights.zero_()
-        big = 2 ** 26
-        weights[4], weights[12], weights[13], weights[22] = 1, -big, big, 1
-        # At an interior point the old ascending-offset reduction returns exactly 1.
-        ascending = feats.new_zeros(())
-        for weight in weights:
-            ascending += weight
-        self.assertEqual(ascending.item(), 1)
 
         indices = torch.cat([coords.new_zeros((level.n, 1)), coords], dim=1)
         tensor = sparse.FlexSparseTensor(feats, indices, [6] * 3, 1)
@@ -70,7 +91,7 @@ class StreamedConvolution(unittest.TestCase):
         self.assertEqual(reference[7].item(), 0)
 
         with patch.object(sparse, "_SPCONV_INT32_BYTE_LIMIT", limit), patch.object(sparse, "_BACKEND", "flex_gemm"), \
-                patch.object(conv, "CHUNK_ROWS", 4), patch.object(conv, "_flex", side_effect=AssertionError):
+                patch.object(conv, "HIP_CHUNK_ROWS", 4), patch.object(conv, "_flex", side_effect=AssertionError):
             large = streamed.conv_takes_large_path(conv, level.n, feats.dtype)
             self.assertTrue(large)
             for max_rows, count in [(level.n, 1), (12, 2)]:
@@ -91,6 +112,7 @@ class StreamedConvolution(unittest.TestCase):
             self.assertTrue(torch.equal(conv(tensor).features, reference))
 
     @torch.no_grad()
+    @patch.object(torch.version, "hip", "7.13")
     def test_pair_direction_bias_and_dtype(self):
         gen = torch.Generator().manual_seed(17)
         coords = torch.cartesian_prod(torch.arange(3), torch.arange(4), torch.arange(5)).int()
@@ -103,7 +125,7 @@ class StreamedConvolution(unittest.TestCase):
         dense = torch.zeros(1, 2, 3, 4, 5)
         dense[0, :, x, y, z] = feats.float().T
         ref = torch.nn.functional.conv3d(dense, conv.weight.permute(0, 4, 1, 2, 3), conv.bias, padding=1)
-        with patch.object(sparse, "_BACKEND", "flex_gemm"), patch.object(conv, "CHUNK_ROWS", 8):
+        with patch.object(sparse, "_BACKEND", "flex_gemm"), patch.object(conv, "HIP_CHUNK_ROWS", 8):
             out = streamed.sparse_conv(conv, feats, coords, 5, large=True)
         self.assertEqual(out.dtype, feats.dtype)
         self.assertTrue(torch.equal(out, ref[0, :, x, y, z].T.half()))
@@ -152,6 +174,42 @@ class HipRowProduct(unittest.TestCase):
         dx, dw = torch.autograd.grad(y, (x, w), grad)
         torch.testing.assert_close(dx, grad @ w)
         torch.testing.assert_close(dw, grad.T @ x)
+
+
+class RowProductCalibration(unittest.TestCase):
+    def test_actual_launcher_specializations_for_shipped_weights(self):
+        from triton.backends.amd.compiler import HIPBackend
+        from sparc3d.ops import spconv_tuning
+        from sparc3d.ops.triton import row_product
+
+        class SmallCpuAllocations(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                kwargs = kwargs or {}
+                if func in (torch.ones, torch.empty_strided) and kwargs.get("device") == "cuda:0":
+                    kwargs = dict(kwargs, device="cpu")
+                return func(*args, **kwargs)
+
+        launches = []
+
+        def record(x, weight, out, m, n, k, stride, *tile, **options):
+            self.assertEqual((m, x.shape, weight.shape, out.shape), (32, (32, k), (n, k), (32, n)))
+            self.assertEqual((stride, weight.stride()), (27 * k, (27 * k, 1)))
+            self.assertEqual((weight.dtype, out.dtype), (x.dtype, x.dtype))
+            launches.append((k, n, x.dtype, HIPBackend.is_within_2gb(x)))
+
+        kernel = MagicMock()
+        kernel.__getitem__.return_value = record
+        with patch.object(torch.version, "hip", None), patch.object(spconv_tuning, "shapes", side_effect=AssertionError):
+            self.assertEqual(row_product.warm_row_products("cuda:0"), 0)
+        with patch.object(torch.version, "hip", "7.13"), patch.object(sparse, "_BACKEND", "flex_gemm"):
+            self.assertEqual(row_product.warm_row_products("cpu"), 0)
+            shipped = spconv_tuning.shapes()
+            with SmallCpuAllocations(), patch.object(row_product, "_row_product", kernel):
+                calls = row_product.warm_row_products("cuda:0")
+        self.assertEqual(calls, len(launches))
+        self.assertEqual(launches, [(*shape, small) for shape in shipped for small in (True, False)])
+        self.assertIn((128, 128, torch.float32, True), launches)
+        self.assertIn((128, 40, torch.float32, False), launches)
 
 
 class ChildProjection(unittest.TestCase):

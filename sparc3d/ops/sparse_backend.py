@@ -356,7 +356,7 @@ class _NeighbourData:
 
     def __init__(self, cache: Any = None, table: Any = None):
         self.cache = cache          # flex_gemm's neighbour cache
-        self.table = table          # first half of the kernel's neighbour rows, mirrored during reduction
+        self.table = table          # target-to-source rows per offset (HIP stores only the first half)
 
 
 class FlexSparseTensor:
@@ -378,9 +378,8 @@ class FlexSparseTensor:
         return None if key is None else self.indice_dict.get(key)
 
 
-def _neighbour_table(indices: torch.Tensor, spatial_shape: Any, kernel_size: tuple) -> torch.Tensor:
-    """First half of the kernel's offsets, in weight order. Each column maps target to source (-1 if absent).
-    Reversing its valid pairs gives the mirrored offset."""
+def _neighbour_table(indices: torch.Tensor, spatial_shape: Any, kernel_size: tuple, columns: int) -> torch.Tensor:
+    """The first `columns` offsets in weight order, mapping target to source (-1 if absent)."""
     dims = [int(d) for d in spatial_shape]
     idx = indices.long()
     def key(c):     # batch, x, y, z -> one int64
@@ -389,10 +388,9 @@ def _neighbour_table(indices: torch.Tensor, spatial_shape: Any, kernel_size: tup
     order = torch.argsort(keys)
     sorted_keys = keys[order]
     r = [k // 2 for k in kernel_size]
-    center = prod(kernel_size) // 2
-    table = torch.empty((len(idx), center), dtype=torch.long, device=idx.device)
+    table = torch.empty((len(idx), columns), dtype=torch.long, device=idx.device)
     offsets = product(*(range(-radius, radius + 1) for radius in r))
-    for col, (a, b, c) in enumerate(islice(offsets, center)):
+    for col, (a, b, c) in enumerate(islice(offsets, columns)):
         n = idx.clone()
         n[:, 1] += a
         n[:, 2] += b
@@ -409,8 +407,8 @@ class FlexSubMConv3d(nn.Module):
     """spconv.SubMConv3d's contract on flex_gemm: same parameters, returns a FlexSparseTensor over the input's
     coordinates in their order, ignores autocast and returns the input's dtype (as the spconv subclass above)."""
 
-    # Bound each gathered product. The native matmul fallback also pads short chunks.
-    CHUNK_ROWS = 65_536
+    CHUNK_ROWS = 250_000
+    HIP_CHUNK_ROWS = 65_536
 
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3, bias: bool = True,
                  indice_key: Optional[str] = None, **_unused: Any):
@@ -451,20 +449,39 @@ class FlexSubMConv3d(nn.Module):
         return out
 
     def _chunked(self, x: FlexSparseTensor, data: _NeighbourData) -> torch.Tensor:
-        """Match the streamed spconv accumulation order: center, offset and mirror pairs, bias."""
+        """Use the original flex reduction on CUDA and the budget-invariant reduction on HIP."""
+        volume = prod(self.kernel_size)
         if data.table is None:
-            data.table = _neighbour_table(x.indices, x.spatial_shape, self.kernel_size)
+            columns = volume // 2 if torch.version.hip else volume
+            data.table = _neighbour_table(x.indices, x.spatial_shape, self.kernel_size, columns)
         feats = x.features
-        weights = self.weight.reshape(self.out_channels, -1, self.in_channels)
+        weights = self.weight.reshape(self.out_channels, volume, self.in_channels)
+        if torch.version.hip:
+            out = self._hip_chunked(feats, weights, data.table)
+        else:
+            out = feats.new_zeros((len(feats), self.out_channels))
+            for start in range(0, len(feats), self.CHUNK_ROWS):
+                stop = min(start + self.CHUNK_ROWS, len(feats))
+                rows = data.table[start:stop]
+                for k in range(volume):
+                    nb = rows[:, k]
+                    hit = nb >= 0
+                    if bool(hit.any()):
+                        out[start:stop][hit] += feats[nb[hit]] @ weights[:, k, :].T
+        if self.bias is not None:
+            out.add_(self.bias)
+        return out
+
+    def _hip_chunked(self, feats, weights, table) -> torch.Tensor:
+        """Match streamed spconv's center product followed by each offset and its mirror."""
         center = weights.shape[1] // 2
         out = feats.new_empty((len(feats), self.out_channels))
-        chunk = self.CHUNK_ROWS
-        hip_product = feats.is_cuda and torch.version.hip
-        if hip_product:
+        chunk = self.HIP_CHUNK_ROWS
+        if feats.is_cuda:
             from .triton.row_product import RowProduct
 
         def multiply(rows, offset):
-            if hip_product:
+            if feats.is_cuda:
                 return RowProduct.apply(rows, weights[:, offset, :])
             count = len(rows)
             if count < chunk:
@@ -482,18 +499,16 @@ class FlexSubMConv3d(nn.Module):
                 out.index_add_(0, target[rows], multiply(feats[source[rows]], offset))
 
         for offset in range(center):
-            neighbours = data.table[:, offset]
+            neighbours = table[:, offset]
             targets = (neighbours >= 0).nonzero().flatten()
             sources = neighbours[targets]
             accumulate(sources, targets, offset)
             accumulate(targets, sources, weights.shape[1] - 1 - offset)
-        if self.bias is not None:
-            out.add_(self.bias)
         return out
 
     def forward(self, x: FlexSparseTensor, *, large: bool | None = None) -> FlexSparseTensor:
         feats_dtype = x.features.dtype
-        if large is None:
+        if large is None or not torch.version.hip:
             element = max(x.features.element_size(), self.weight.element_size())
             large = x.features.numel() * element >= _SPCONV_INT32_BYTE_LIMIT
         with torch.autocast("cuda", enabled=False):
