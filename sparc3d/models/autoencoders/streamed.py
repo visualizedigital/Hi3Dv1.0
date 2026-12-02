@@ -635,23 +635,39 @@ class ChildSource:
         self.parent, self.store, self.src, self.proj, self.channels = parent, store, src, proj, channels
         self.dtype: torch.dtype | None = None
         """The projection's output dtype, known once a row was made."""
+        self.max_parents = max(1, PROJ_CHUNK_BYTES // (16 * channels))
+        # The cuBLAS height threshold in tall() was measured on RTX. On HIP, keep
+        # both the GEMM shape and each parent's row in it fixed across all reads.
+        self.projection_pieces = plan_pieces(parent, self.max_parents, 0, 0) if torch.version.hip else None
 
     def fetch(self, level: Level, box: Box):
         """Queue the copies of the parents of ``box`` (a box of the child level)."""
         xa, xb, ya, yb = level.clamp(box)
         parent_box = (xa // 2, (xb + 1) // 2, ya // 2, (yb + 1) // 2)
-        parents = self.parent.ranges(parent_box)
-        return level, (xa, xb, ya, yb), parent_box, parents, self.store.fetch(parents)
+        if self.projection_pieces is None:
+            units = plan_pieces(self.parent, self.max_parents, 0, 0, parent_box)
+            parents = self.parent.ranges(parent_box)
+        else:
+            x0, x1, y0, y1 = parent_box
+            units = [p for p in self.projection_pieces if p.x0 < x1 and x0 < p.x1 and p.y0 < y1 and y0 < p.y1]
+            parents = []
+            for unit in units:
+                ((a, b),) = self.parent.ranges(unit.box)
+                if parents and parents[-1][1] == a:
+                    parents[-1] = (parents[-1][0], b)
+                else:
+                    parents.append((a, b))
+        return level, (xa, xb, ya, yb), units, parents, self.store.fetch(parents)
 
     def get(self, fetched) -> torch.Tensor:
         """The rows of the box, in order. The projection runs over pieces of the parents (whole lines,
         whose children are whole lines of the child level), :data:`PROJ_CHUNK_BYTES` of output at a time."""
-        level, (xa, xb, ya, yb), parent_box, parents, pending = fetched
+        level, (xa, xb, ya, yb), units, parents, pending = fetched
         rows = pending.get()
         children = level.ranges((xa, xb, ya, yb))
         out = None
         channels = self.channels
-        for unit in plan_pieces(self.parent, max(1, PROJ_CHUNK_BYTES // (16 * channels)), 0, 0, parent_box):
+        for unit in units:
             ((s0, s1),) = self.parent.ranges(unit.box)
             at = offset_in(parents, s0)
             x = tall(self.proj, rows[at:at + s1 - s0]).view(-1, channels)

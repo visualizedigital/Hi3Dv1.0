@@ -109,6 +109,46 @@ class StreamedConvolution(unittest.TestCase):
         self.assertTrue(torch.equal(out, ref[0, :, x, y, z].T.half()))
 
 
+class ChildProjection(unittest.TestCase):
+    def test_projection_uses_same_gemm_rows_for_whole_level_halos_and_strips(self):
+        coords = torch.tensor([p for p in product(range(6), range(6), (0, 2)) if sum(p) % 3], dtype=torch.int32)
+        parent = streamed.Level.build(coords, 6)
+        offsets = torch.tensor(list(product(range(2), repeat=3)), dtype=torch.int32)
+        children = (2 * coords[:, None, :] + offsets).reshape(-1, 3)
+        order = torch.argsort(streamed.lattice_key(children, 12))
+        src = order[order % 5 != 0]  # occupancy prunes some children
+        level = streamed.Level.build(children[src], 12)
+        device = torch.device("cpu")
+        store = streamed.Store(torch.arange(parent.n).view(-1, 1), streamed.Streams(device), device)
+
+        def project(rows):
+            # The first channel identifies every child. The second makes both GEMM
+            # height and the parent's position observable without a vendor BLAS.
+            ids = rows * 8 + torch.arange(8)
+            position = len(rows) * 100 + torch.arange(len(rows))[:, None]
+            return torch.stack((ids, position.expand_as(ids)), dim=-1).view(len(rows), 16)
+
+        whole = (0, 12, 0, 12)
+        boxes = [(0, 7, -1, 13), (5, 12, 0, 12), (3, 10, 3, 9), (7, 9, 9, 11), (2, 2, 0, 12)]
+        tall = streamed.tall
+        for max_parents in (21, 5):  # multi-layer tiles and a dense layer split along y
+            with self.subTest(max_parents=max_parents), patch.object(streamed, "PROJ_CHUNK_BYTES", 32 * max_parents), \
+                    patch.object(streamed, "tall", lambda fn, rows: tall(fn, rows, min_rows=4)):
+                with patch.object(torch.version, "hip", None):
+                    local = streamed.ChildSource(parent, store, src, project, 2)
+                with patch.object(torch.version, "hip", "7.13"):
+                    fixed = streamed.ChildSource(parent, store, src, project, 2)
+                reference = local.get(local.fetch(level, whole))
+                self.assertTrue(torch.equal(reference[:, 0], src))
+                self.assertTrue(torch.equal(fixed.get(fixed.fetch(level, whole)), reference))
+                old_differs = False
+                for box in boxes:
+                    want = streamed.take(reference, level.ranges(box))
+                    self.assertTrue(torch.equal(fixed.get(fixed.fetch(level, box)), want))
+                    old_differs |= not torch.equal(local.get(local.fetch(level, box)), want)
+                self.assertTrue(old_differs)
+
+
 class VendorSelection(unittest.TestCase):
     def test_importable_spconv_and_flash(self):
         spconv, pt, flash = (ModuleType(n) for n in ("spconv", "spconv.pytorch", "flash_attn"))
