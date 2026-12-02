@@ -109,6 +109,51 @@ class StreamedConvolution(unittest.TestCase):
         self.assertTrue(torch.equal(out, ref[0, :, x, y, z].T.half()))
 
 
+class HipRowProduct(unittest.TestCase):
+    def setUp(self):
+        from triton.runtime.interpreter import InterpretedFunction
+        from sparc3d.ops.triton import row_product
+
+        # Execute the actual tile program with CPU tensors, including its masked loads and stores.
+        kernel = row_product._row_product
+        interpreter = kernel if isinstance(kernel, InterpretedFunction) else InterpretedFunction(kernel.fn)
+        patcher = patch.object(row_product, "_row_product", interpreter)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.multiply = row_product.RowProduct.apply
+
+    def test_same_row_in_different_slots_chunks_and_masked_tail(self):
+        gen = torch.Generator().manual_seed(42)
+        # Slots 6408 and 8050 in the RX witness land in lanes 8 and 18 of a 32-row tile.
+        x = torch.randn(89, 37, generator=gen)
+        x[50] = x[8]
+        w = torch.randn(41, 27, 37, generator=gen)[:, 13, :]
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                rows = x.to(dtype)
+                weight = w if dtype == w.dtype else w.to(dtype)
+                y = self.multiply(rows, weight)
+                together = torch.cat([self.multiply(piece, weight) for piece in rows.split([9, 39, 1, 40])])
+                self.assertTrue(torch.equal(y.view(torch.uint8), together.view(torch.uint8)))
+                self.assertTrue(torch.equal(y[8].view(torch.uint8), y[50].view(torch.uint8)))
+                ref = rows.double() @ weight.double().T
+                scale = rows.double().abs() @ weight.double().abs().T
+                accum = torch.float64 if dtype == torch.float64 else torch.float32
+                bound = 37 * torch.finfo(accum).eps * scale + torch.finfo(dtype).eps * ref.abs()
+                self.assertTrue(torch.all((y.double() - ref).abs() <= bound))
+
+    def test_noncontiguous_operands_and_gradients(self):
+        gen = torch.Generator().manual_seed(6)
+        x = torch.randn(11, 23, dtype=torch.float64, generator=gen).T.requires_grad_()
+        w = torch.randn(11, 7, dtype=torch.float64, generator=gen).T.requires_grad_()
+        grad = torch.randn(23, 7, dtype=torch.float64, generator=gen)
+        y = self.multiply(x, w)
+        torch.testing.assert_close(y, x @ w.T)
+        dx, dw = torch.autograd.grad(y, (x, w), grad)
+        torch.testing.assert_close(dx, grad @ w)
+        torch.testing.assert_close(dw, grad.T @ x)
+
+
 class ChildProjection(unittest.TestCase):
     def test_projection_uses_same_gemm_rows_for_whole_level_halos_and_strips(self):
         coords = torch.tensor([p for p in product(range(6), range(6), (0, 2)) if sum(p) % 3], dtype=torch.int32)

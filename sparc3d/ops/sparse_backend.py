@@ -409,8 +409,7 @@ class FlexSubMConv3d(nn.Module):
     """spconv.SubMConv3d's contract on flex_gemm: same parameters, returns a FlexSparseTensor over the input's
     coordinates in their order, ignores autocast and returns the input's dtype (as the spconv subclass above)."""
 
-    # Keep the GEMM shape fixed even for the last rows of a slab or a sparse offset.
-    # 65,536 is the streamed decoder's large-product padding height.
+    # Bound each gathered product. The native matmul fallback also pads short chunks.
     CHUNK_ROWS = 65_536
 
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3, bias: bool = True,
@@ -460,8 +459,13 @@ class FlexSubMConv3d(nn.Module):
         center = weights.shape[1] // 2
         out = feats.new_empty((len(feats), self.out_channels))
         chunk = self.CHUNK_ROWS
+        hip_product = feats.is_cuda and torch.version.hip
+        if hip_product:
+            from .triton.row_product import RowProduct
 
         def multiply(rows, offset):
+            if hip_product:
+                return RowProduct.apply(rows, weights[:, offset, :])
             count = len(rows)
             if count < chunk:
                 padded = rows.new_zeros((chunk, self.in_channels))
